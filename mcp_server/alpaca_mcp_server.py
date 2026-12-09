@@ -250,22 +250,20 @@ def get_current_user() -> dict:
 
 
 @mcp.tool
-def add_to_watchlist(symbol: str) -> dict:
+def add_to_watchlist(symbol: str, email: str) -> dict:
     """
     Add a stock to the watchlist by fetching its current quote from Massive.com
     and storing it in the Lakebase watchlist table.
     
-    Uses the authenticated user's email as the user_id.
-    
     Args:
         symbol: Stock ticker symbol, e.g. "AAPL".
+        email: End user's email to associate the watchlist entry with.
     
     Returns:
         A dict with the quote data and confirmation that it was added to the watchlist.
     """
     try:
-        # Get the actual end user's email (not the service principal)
-        user_email = _get_end_user_email()
+        user_email = email
         
         # Get quote from Massive.com
         quote = massive_broker.get_quote(symbol)
@@ -304,22 +302,18 @@ def add_to_watchlist(symbol: str) -> dict:
 
 
 @mcp.tool
-def get_watchlist(limit: int = 100, email: str = 'zach@dataexpert.io') -> dict:
+def get_watchlist(email: str, limit: int = 100) -> dict:
     """
-    Retrieve all stocks in the authenticated user's watchlist from Lakebase.
-    
-    Uses the authenticated user's email as the user_id.
+    Retrieve all stocks in the given user's watchlist from Lakebase.
     
     Args:
+        email: End user's email whose watchlist to retrieve.
         limit: Maximum number of entries to return (default: 100).
-        email: authenticate user's email
     
     Returns:
         A dict with watchlist entries sorted by most recently added.
     """
     try:
-        # Get the actual end user's email (not the service principal)
-        
         sql = """
         SELECT 
             symbol,
