@@ -4,12 +4,21 @@ Alpaca Markets paper-trading MCP server.
 Exposes paper-trading tools over MCP (Model Context Protocol) so a
 Databricks Agent Bricks agent can call them like any other tool:
     - get_quote(symbol)
-    - place_trade(account_id, symbol, side, quantity)
+    - stage_trade(account_id, symbol, side, quantity) - look up the cost of a
+      proposed trade, summarize it, and return a one-time 5-digit
+      confirmation code. Does NOT place an order.
+    - execute_trade(account_id, symbol, side, quantity, confirmation_code) -
+      place the order, but only if a valid confirmation code from stage_trade
+      for the exact same trade is supplied back.
     - get_positions(account_id)
     - get_account_summary(account_id)
     - get_order_history(account_id, limit)
     - get_balance(account_id)
     - get_current_user()
+
+Every tool call is traced to the mcp_traces Lakebase table (session ID
+from the Mcp-Session-Id header, end user email, arguments, result, and
+duration) - see schema_mcp_traces.sql and the tracing section below.
 
 These tools are backed by Alpaca Markets' real, hosted paper-trading
 account (see alpaca_broker.py), so students can safely wire an Agent
@@ -34,9 +43,16 @@ Run locally:
     python alpaca_mcp_server.py
 """
 
-import os
+import functools
+import inspect
+import json
 import logging
+import os
+import random
+import time
+import uuid
 from contextvars import ContextVar
+from threading import Lock
 
 from fastmcp import FastMCP
 from sentence_transformers import SentenceTransformer
@@ -88,13 +104,165 @@ def _get_end_user_email() -> str:
 mcp = FastMCP("alpaca-paper-trading")
 
 
+# --- MCP call tracing --------------------------------------------------------
+# Every tool call is recorded to the mcp_traces Lakebase table with the agent
+# session ID, the end user, the tool name, the arguments, the result, and
+# the duration. Sessions are identified by the Mcp-Session-Id header that
+# MCP clients (e.g. Agent Bricks) send on every request after the initialize
+# handshake - one unique ID per agent session. When the header is absent
+# (e.g. local runs), a synthetic session ID is generated instead.
+# Trace failures are logged but never break the tool call itself.
+
+TRACE_TABLE_NAME = os.environ.get("TRACE_TABLE_NAME", "mcp_traces")
+_MAX_TRACE_JSON_CHARS = 16000
+_trace_table_ready = False
+
+
+def _get_session_id() -> str:
+    """Unique ID for the current agent session.
+
+    Prefers the Mcp-Session-Id header (issued once per agent session during
+    the MCP initialize handshake and echoed on every subsequent request);
+    falls back to a generated unique ID when the header is not available.
+    """
+    session_id = _request_context.get().get('mcp-session-id')
+    if session_id:
+        return session_id
+    return f"gen-{uuid.uuid4().hex[:12]}"
+
+
+def _get_end_user_email_safe() -> str | None:
+    """End user email from request headers, or None. Never raises."""
+    headers = _request_context.get()
+    return headers.get('x-forwarded-user') or headers.get('x-forwarded-email')
+
+
+def _ensure_trace_table() -> None:
+    """Create the mcp_traces table on first use (idempotent, self-healing)."""
+    global _trace_table_ready
+    if _trace_table_ready:
+        return
+    lakebase.run_write(f"""
+        CREATE TABLE IF NOT EXISTS {TRACE_TABLE_NAME} (
+            trace_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            session_id VARCHAR(64) NOT NULL,
+            user_email VARCHAR(255),
+            tool_name VARCHAR(100) NOT NULL,
+            arguments JSONB,
+            result JSONB,
+            status VARCHAR(20) NOT NULL,
+            error_message TEXT,
+            duration_ms INTEGER,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    """)
+    lakebase.run_write(
+        f"CREATE INDEX IF NOT EXISTS idx_{TRACE_TABLE_NAME}_session "
+        f"ON {TRACE_TABLE_NAME}(session_id, created_at DESC)"
+    )
+    lakebase.run_write(
+        f"CREATE INDEX IF NOT EXISTS idx_{TRACE_TABLE_NAME}_tool "
+        f"ON {TRACE_TABLE_NAME}(tool_name, created_at DESC)"
+    )
+    _trace_table_ready = True
+
+
+def _record_trace(
+    session_id: str,
+    user_email: str | None,
+    tool_name: str,
+    arguments: dict,
+    result,
+    status: str,
+    error_message: str | None,
+    duration_ms: int,
+) -> None:
+    """Persist one trace row. Failures are logged, never raised."""
+    try:
+        _ensure_trace_table()
+        arguments_json = json.dumps(arguments, default=str)[:_MAX_TRACE_JSON_CHARS]
+        result_json = (
+            json.dumps(result, default=str)[:_MAX_TRACE_JSON_CHARS]
+            if result is not None
+            else None
+        )
+        lakebase.run_write(
+            f"""
+            INSERT INTO {TRACE_TABLE_NAME}
+                (session_id, user_email, tool_name, arguments, result,
+                 status, error_message, duration_ms)
+            VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)
+            """,
+            (
+                session_id,
+                user_email,
+                tool_name,
+                arguments_json,
+                result_json,
+                status,
+                error_message,
+                duration_ms,
+            ),
+        )
+    except Exception:
+        logger.exception(f"Failed to record MCP trace for tool {tool_name}")
+
+
+def trace_calls(fn):
+    """Decorator that traces an MCP tool call into Lakebase.
+
+    Stack it directly under @mcp.tool:
+        @mcp.tool
+        @trace_calls
+        def my_tool(...): ...
+
+    Preserves the wrapped function's signature (so the MCP tool schema is
+    built from the original parameters, not the wrapper's *args/**kwargs)
+    and records arguments, result, status, and duration per call.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        session_id = _get_session_id()
+        user_email = _get_end_user_email_safe()
+        call_args = {"args": list(args), "kwargs": kwargs}
+        started = time.perf_counter()
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as e:
+            _record_trace(
+                session_id, user_email, fn.__name__, call_args,
+                None, "error", str(e),
+                round((time.perf_counter() - started) * 1000),
+            )
+            raise
+        status = "success"
+        error_message = None
+        if isinstance(result, dict) and result.get("status") == "error":
+            status = "error"
+            error_message = result.get("message")
+        _record_trace(
+            session_id, user_email, fn.__name__, call_args,
+            result, status, error_message,
+            round((time.perf_counter() - started) * 1000),
+        )
+        return result
+
+    # Keep the MCP tool schema identical to the undecorated function's
+    wrapper.__signature__ = inspect.signature(fn)
+    return wrapper
+
+
 class RequestContextMiddleware(BaseHTTPMiddleware):
     """Middleware to capture HTTP headers containing end-user identity."""
     async def dispatch(self, request: Request, call_next):
-        # Capture headers that Databricks injects with user identity
+        # Capture headers that Databricks injects with user identity, plus
+        # the MCP session header (one unique ID per agent session, issued
+        # during the MCP initialize handshake and sent on every call after)
         headers = {
             'x-forwarded-user': request.headers.get('x-forwarded-user'),
             'x-forwarded-email': request.headers.get('x-forwarded-email'),
+            'mcp-session-id': request.headers.get('mcp-session-id'),
         }
         _request_context.set(headers)
         response = await call_next(request)
@@ -102,6 +270,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
 
 
 @mcp.tool
+@trace_calls
 def get_quote(symbol: str) -> dict:
     """
     Get the latest real quote for a stock ticker symbol from Massive.com.
@@ -115,11 +284,66 @@ def get_quote(symbol: str) -> dict:
     return massive_broker.get_quote(symbol)
 
 
+# --- Two-step trade confirmation ------------------------------------------
+# stage_trade() looks up the live cost of a proposed trade and returns a
+# summary plus a random 5-digit confirmation code. execute_trade() refuses to
+# submit anything unless the user supplies back a code that was issued by a
+# stage_trade() call for the exact same trade. Codes are single-use and expire
+# after 10 minutes. State is in-memory (this server runs as a single
+# Databricks App process); it resets on restart.
+
+_STAGED_TRADE_TTL_SECONDS = 600
+_staged_trades: dict = {}
+_staged_trades_lock = Lock()
+
+
+def _validate_trade_params(symbol: str, side: str, quantity: float) -> tuple[str, str, float]:
+    """Normalize and validate the trade parameters shared by both tools."""
+    symbol = symbol.strip().upper()
+    side = side.strip().upper()
+    quantity = float(quantity)
+    if side not in ("BUY", "SELL"):
+        raise ValueError(f"side must be 'BUY' or 'SELL', got {side!r}")
+    if quantity <= 0:
+        raise ValueError(f"quantity must be positive, got {quantity!r}")
+    return symbol, side, quantity
+
+
+def _consume_staged_trade(confirmation_code: str, symbol: str, side: str, quantity: float) -> dict:
+    """Pop and validate the staged trade matching this confirmation code."""
+    code = confirmation_code.strip()
+    with _staged_trades_lock:
+        staged = _staged_trades.pop(code, None)
+    if staged is None:
+        raise ValueError(
+            "Unknown or already-used confirmation code. Call stage_trade first, "
+            "then pass back the 5-digit confirmation_code it returned."
+        )
+    if time.time() - staged["staged_at"] > _STAGED_TRADE_TTL_SECONDS:
+        raise ValueError(
+            "Confirmation code has expired (older than 10 minutes). "
+            "Call stage_trade again to get a fresh code."
+        )
+    if (symbol, side, quantity) != (staged["symbol"], staged["side"], staged["quantity"]):
+        raise ValueError(
+            "Confirmation code does not match this trade - it was issued for "
+            f"{staged['side']} {staged['quantity']} {staged['symbol']}. "
+            "Call stage_trade again for the new trade."
+        )
+    return staged
+
+
 @mcp.tool
-def place_trade(account_id: str, symbol: str, side: str, quantity: float) -> dict:
+@trace_calls
+def stage_trade(account_id: str, symbol: str, side: str, quantity: float) -> dict:
     """
-    Place a real market order (paper trade) - BUY or SELL - against the
-    configured Alpaca paper trading account.
+    Stage a proposed paper trade WITHOUT executing it: look up the live
+    quote, estimate the total cost, and return a summary plus a one-time
+    5-digit confirmation code.
+
+    No order is placed by this tool. To actually place the trade, the user
+    must call execute_trade with the exact same account_id, symbol, side,
+    and quantity, plus the confirmation_code returned here.
 
     Args:
         account_id: Accepted for signature compatibility; not used to
@@ -130,13 +354,90 @@ def place_trade(account_id: str, symbol: str, side: str, quantity: float) -> dic
         quantity: Number of shares to trade (must be positive).
 
     Returns:
-        A dict describing the order (id, symbol, side, quantity,
-        price, notional, status, created_at).
+        A dict with the trade summary (symbol, side, quantity, quote,
+        estimated_cost) and a one-time 5-digit confirmation_code.
     """
-    return alpaca_broker.place_order(account_id, symbol, side, quantity)
+    try:
+        symbol, side, quantity = _validate_trade_params(symbol, side, quantity)
+
+        quote = massive_broker.get_quote(symbol)
+        price = quote.get("price")
+        estimated_cost = round(price * quantity, 2) if price is not None else None
+
+        confirmation_code = f"{random.randint(0, 99999):05d}"
+        with _staged_trades_lock:
+            _staged_trades[confirmation_code] = {
+                "account_id": account_id,
+                "symbol": symbol,
+                "side": side,
+                "quantity": quantity,
+                "staged_at": time.time(),
+            }
+
+        return {
+            "status": "staged",
+            "message": (
+                f"Proposed trade: {side} {quantity} {symbol} at ~${price}/share "
+                f"= ~${estimated_cost:,} total. NOT yet placed."
+            ),
+            "symbol": symbol,
+            "side": side,
+            "quantity": quantity,
+            "quote": quote,
+            "estimated_cost": estimated_cost,
+            "confirmation_code": confirmation_code,
+            "instructions": (
+                "Trade NOT executed. Review the summary above. To place it, call "
+                "execute_trade with these exact parameters and this confirmation_code. "
+                "The code is single-use and expires in 10 minutes."
+            ),
+        }
+    except ValueError as e:
+        return {"status": "error", "message": str(e)}
 
 
 @mcp.tool
+@trace_calls
+def execute_trade(
+    account_id: str,
+    symbol: str,
+    side: str,
+    quantity: float,
+    confirmation_code: str,
+) -> dict:
+    """
+    Place a real market order (paper trade) - BUY or SELL - against the
+    configured Alpaca paper trading account, but ONLY if a valid one-time
+    confirmation code is supplied. Codes are issued by stage_trade for the
+    exact same trade (same symbol, side, and quantity) and expire after
+    10 minutes.
+
+    Args:
+        account_id: Accepted for signature compatibility; not used to
+            select an account (Alpaca paper trading is one account per
+            API key pair).
+        symbol: Stock ticker symbol, e.g. "AAPL". Must match the staged trade.
+        side: "BUY" or "SELL". Must match the staged trade.
+        quantity: Number of shares to trade (must be positive). Must match
+            the staged trade.
+        confirmation_code: The 5-digit code returned by stage_trade for
+            this trade.
+
+    Returns:
+        A dict describing the order (id, symbol, side, quantity,
+        price, notional, status, created_at), or an error dict if the
+        code is missing, expired, already used, or does not match.
+    """
+    try:
+        symbol, side, quantity = _validate_trade_params(symbol, side, quantity)
+        _consume_staged_trade(confirmation_code, symbol, side, quantity)
+        return alpaca_broker.place_order(account_id, symbol, side, quantity)
+    except ValueError as e:
+        return {"status": "error", "message": str(e)}
+
+
+@mcp.tool
+@trace_calls
 def get_positions(account_id: str) -> list[dict]:
     """
     Get all open positions for the Alpaca paper trading account.
@@ -152,6 +453,7 @@ def get_positions(account_id: str) -> list[dict]:
 
 
 @mcp.tool
+@trace_calls
 def get_account_summary(account_id: str) -> dict:
     """
     Get a full account summary for the Alpaca paper trading account: cash
@@ -170,6 +472,7 @@ def get_account_summary(account_id: str) -> dict:
 
 
 @mcp.tool
+@trace_calls
 def get_order_history(account_id: str, limit: int = 50) -> list[dict]:
     """
     Get recent orders for the Alpaca paper trading account, most recent first.
@@ -187,6 +490,7 @@ def get_order_history(account_id: str, limit: int = 50) -> list[dict]:
 
 
 @mcp.tool
+@trace_calls
 def get_balance(account_id: str) -> dict:
     """
     Get the current cash balance and buying power for the Alpaca paper 
@@ -203,6 +507,7 @@ def get_balance(account_id: str) -> dict:
 
 
 @mcp.tool
+@trace_calls
 def get_current_user() -> dict:
     """
     Get information about the currently authenticated end user accessing the MCP server.
@@ -250,6 +555,7 @@ def get_current_user() -> dict:
 
 
 @mcp.tool
+@trace_calls
 def add_to_watchlist(symbol: str, email: str) -> dict:
     """
     Add a stock to the watchlist by fetching its current quote from Massive.com
@@ -302,6 +608,7 @@ def add_to_watchlist(symbol: str, email: str) -> dict:
 
 
 @mcp.tool
+@trace_calls
 def get_watchlist(email: str, limit: int = 100) -> dict:
     """
     Retrieve all stocks in the given user's watchlist from Lakebase.
@@ -341,6 +648,7 @@ def get_watchlist(email: str, limit: int = 100) -> dict:
 
 
 @mcp.tool
+@trace_calls
 def remove_from_watchlist(symbol: str) -> dict:
     """
     Remove a stock from the authenticated user's watchlist.
@@ -389,6 +697,7 @@ def remove_from_watchlist(symbol: str) -> dict:
 
 
 @mcp.tool
+@trace_calls
 def vector_search(query: str, limit: int = 10, search_chunks: bool = True) -> dict:
     """
     Semantic search over ticker news using vector embeddings.
